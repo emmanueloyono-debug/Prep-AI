@@ -9,6 +9,9 @@ Free ($0) local AI browser automation & page-locked quiz/exercise solver powered
   - Extracts reading passages and questions in clean groups (avoiding text truncation).
   - Downloads and attaches passage images (tables, notices, schedules, charts) directly to Gemini.
   - Solves one passage group at a time using structured JSON output + `HIGH` thinking level, clicks each answer in the DOM, and verifies `0` unanswered questions before optional submission.
+- **Page-Locked Listening Solver (`solve_listening.py` / `listen.bat`):**
+  - Attaches to your open Chrome tab, detects audio tracks (`<audio>`, custom player attributes, loaded audio resources, or a manual `--audio` file/URL), and fetches them using your logged-in Chrome session.
+  - Sends audio + any attached images (e.g. TOEIC Part 1 photos or Part 3/4 charts) + questions natively to Gemini, supports spoken-only options (Parts 1 & 2) and 3-option questions, clicks answers in the DOM, and verifies `0` unanswered before optional `--submit`.
 - **General Browser Agent (`agent.py` / `run.bat`):**
   - Supports both a **fresh Chrome window** and **attaching to an open Chrome tab** (with an interactive numbered tab picker).
   - Enforces domain locking (`allowed_domains`) by default unless `--allow-navigation` is passed.
@@ -40,7 +43,25 @@ In Google Chrome, open `chrome://inspect/#remote-debugging` and check **Allow re
   .\solve.bat --match "id=22435707" --submit
   ```
 
-### 3. General Browser Agent (`run.bat`)
+### 3. Listening Comprehension Solver (`listen.bat`)
+- **Interactive tab picker (review before submitting):**
+  ```powershell
+  .\listen.bat
+  ```
+- **Match a specific Chrome tab:**
+  ```powershell
+  .\listen.bat --match "prepmyfuture.com/platform/exercises/continue"
+  ```
+- **Answer and click Validate/Submit automatically:**
+  ```powershell
+  .\listen.bat --match "id=22435707" --submit
+  ```
+- **Optional manual audio file/URL override:**
+  ```powershell
+  .\listen.bat --match "prepmyfuture.com" --audio "C:\path\to\track.mp3"
+  ```
+
+### 4. General Browser Agent (`run.bat`)
 - **Interactive mode (tab picker + follow-up instructions):**
   ```powershell
   .\run.bat
