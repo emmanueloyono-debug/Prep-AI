@@ -101,46 +101,42 @@ EXTRACT_JS = r"""(() => {
         };
     }
 
+    // Walk the full document rather than form.children: malformed HTML inside a passage
+    // can close <form> or .question early, leaving later questions as siblings outside it.
     const groups = [];
+    const seenQids = new Set();
     let currentSupport = null;
 
-    for (const child of Array.from(form.children)) {
-        const style = getComputedStyle(child);
-        if (style.display === 'none' || child.tagName === 'INPUT') continue;
-        if (child.classList.contains('support-text') && !child.id.startsWith('support-text-fixed_pane')) {
+    for (const el of Array.from(document.querySelectorAll('.support-text, .card'))) {
+        if (getComputedStyle(el).display === 'none') continue;
+        if (el.classList.contains('support-text')) {
+            if (el.id && el.id.startsWith('support-text-fixed_pane')) continue;
+            if (currentSupport && currentSupport.questions.length > 0) {
+                groups.push(currentSupport);
+            }
             currentSupport = {
-                support_id: child.id || `group_${groups.length + 1}`,
-                passage_text: cleanSupportText(child),
-                images: extractImgs(child),
+                support_id: el.id || `group_${groups.length + 1}`,
+                passage_text: cleanSupportText(el),
+                images: extractImgs(el),
                 questions: [],
             };
-            continue;
-        }
-        const cards = Array.from(child.querySelectorAll('.card'));
-        if (cards.length > 0) {
-            const extracted = cards.map(extractCard).filter(q => q.options.length > 0);
-            if (extracted.length === 0) continue;
-            if (currentSupport) {
-                currentSupport.questions.push(...extracted);
-                groups.push(currentSupport);
-                currentSupport = null;
-            } else {
-                groups.push({
+        } else if (el.classList.contains('card')) {
+            const q = extractCard(el);
+            if (q.options.length === 0 || seenQids.has(q.question_id)) continue;
+            seenQids.add(q.question_id);
+            if (!currentSupport) {
+                currentSupport = {
                     support_id: `standalone_${groups.length + 1}`,
                     passage_text: '',
                     images: [],
-                    questions: extracted,
-                });
+                    questions: [],
+                };
             }
+            currentSupport.questions.push(q);
         }
     }
-
-    // Fallback if cards were directly inside form rather than wrapped
-    if (groups.length === 0) {
-        const cards = Array.from(form.querySelectorAll('.card')).map(extractCard).filter(q => q.options.length > 0);
-        if (cards.length > 0) {
-            groups.push({support_id: 'all', passage_text: '', images: [], questions: cards});
-        }
+    if (currentSupport && currentSupport.questions.length > 0) {
+        groups.push(currentSupport);
     }
 
     const submitBtn = document.querySelector('#select, input[type="submit"], button[type="submit"]');
@@ -206,31 +202,36 @@ def solve_group_with_gemini(
             prompt_parts.append(part)
 
     last_err = ""
-    for model_name in models:
-        try:
-            cfg_kwargs: dict[str, Any] = {
-                "response_mime_type": "application/json",
-                "response_schema": GroupAnswers,
-                "temperature": 0.0,
-            }
-            if model_name.startswith("gemini-3") or model_name.startswith("gemini-4"):
-                cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_level="HIGH")
+    for attempt in range(3):
+        if attempt > 0:
+            wait_s = 6 * attempt
+            print(f"  [*] All models busy; waiting {wait_s}s before retry round {attempt + 1}/3...", flush=True)
+            time.sleep(wait_s)
+        for model_name in models:
+            try:
+                cfg_kwargs: dict[str, Any] = {
+                    "response_mime_type": "application/json",
+                    "response_schema": GroupAnswers,
+                    "temperature": 0.0,
+                }
+                if model_name.startswith("gemini-3") or model_name.startswith("gemini-4"):
+                    cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_level="HIGH")
 
-            resp = client.models.generate_content(
-                model=model_name,
-                contents=prompt_parts,
-                config=types.GenerateContentConfig(**cfg_kwargs),
-            )
-            parsed = GroupAnswers.model_validate_json(resp.text)
-            return parsed.answers, model_name
-        except Exception as exc:
-            last_err = f"{model_name}: {exc}"
-            msg = str(exc).lower()
-            if any(k in msg for k in ("503", "unavailable", "429", "resource_exhausted", "quota", "404", "not_found")):
-                print(f"  [!] {model_name} unavailable/busy, trying next model...", flush=True)
+                resp = client.models.generate_content(
+                    model=model_name,
+                    contents=prompt_parts,
+                    config=types.GenerateContentConfig(**cfg_kwargs),
+                )
+                parsed = GroupAnswers.model_validate_json(resp.text)
+                return parsed.answers, model_name
+            except Exception as exc:
+                last_err = f"{model_name}: {exc}"
+                msg = str(exc).lower()
+                if any(k in msg for k in ("503", "unavailable", "429", "resource_exhausted", "quota", "404", "not_found")):
+                    print(f"  [!] {model_name} unavailable/busy, trying next model...", flush=True)
+                    continue
+                print(f"  [!] {model_name} error ({str(exc)[:100]}), trying next model...", flush=True)
                 continue
-            print(f"  [!] {model_name} error ({str(exc)[:100]}), trying next model...", flush=True)
-            continue
 
     raise RuntimeError(f"All models failed for group {group.get('support_id')}: {last_err}")
 

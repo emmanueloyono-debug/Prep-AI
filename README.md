@@ -75,3 +75,8 @@ In Google Chrome, open `chrome://inspect/#remote-debugging` and check **Allow re
 
 - **Free-tier privacy:** Google's free Gemini API tier may use inputs/outputs to improve Google products — do not run it on pages with passwords, banking, or sensitive personal data.
 - **Demo page:** `demo_quiz.html` is included for safe local testing.
+### 4. Full Multi-Phase Exam Orchestrator (`exam.bat`)
+Automatically iterates through every unfinished part (Listening + Reading) on an exam overview page, validates each part, and continues to the next phase:
+```powershell
+.\exam.bat --match "id=2610806"
+```

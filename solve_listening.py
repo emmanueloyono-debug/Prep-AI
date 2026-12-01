@@ -239,77 +239,48 @@ EXTRACT_LISTENING_JS = r"""(() => {
         };
     }
 
+    // Walk the full document in order so both wrapped cards (DIV.half_column > .card),
+    // direct form children (FORM > .card), and cards pushed outside <form> by malformed HTML are found.
     const groups = [];
+    const seenQids = new Set();
     let currentSupport = null;
-    let pendingAudio = [];
-    let pendingImages = [];
 
-    for (const child of Array.from(form.children)) {
-        const style = getComputedStyle(child);
-        if (style.display === 'none' || child.tagName === 'INPUT') continue;
+    for (const el of Array.from(document.querySelectorAll('.support-text, .card'))) {
+        if (getComputedStyle(el).display === 'none') continue;
 
-        if (child.classList.contains('support-text') && !child.id.startsWith('support-text-fixed_pane')) {
+        if (el.classList.contains('support-text')) {
+            if (el.id && el.id.startsWith('support-text-fixed_pane')) continue;
+            if (currentSupport && currentSupport.questions.length > 0) {
+                groups.push(currentSupport);
+            }
             currentSupport = {
-                support_id: child.id || `group_${groups.length + 1}`,
-                passage_text: cleanSupportText(child),
-                images: [...pendingImages, ...extractImgs(child)],
-                audio: dedupeUrls([...pendingAudio, ...extractAudioFromElement(child)]),
+                support_id: el.id || `group_${groups.length + 1}`,
+                passage_text: cleanSupportText(el),
+                images: extractImgs(el),
+                audio: extractAudioFromElement(el),
                 questions: [],
             };
-            pendingAudio = [];
-            pendingImages = [];
-            continue;
-        }
-
-        const cards = Array.from(child.querySelectorAll('.card'));
-        const childAudio = extractAudioFromElement(child);
-        const childImgs = extractImgs(child);
-
-        if (cards.length > 0) {
-            const extracted = cards.map(extractCard).filter(q => q.options.length > 0);
-            if (extracted.length === 0) continue;
-
-            // Collect audio directly on the wrapper (outside individual cards)
-            const cardAudioSet = new Set(extracted.flatMap(q => q.audio.map(a => a.src)));
-            const wrapperOnlyAudio = childAudio.filter(a => !cardAudioSet.has(a.src));
+        } else if (el.classList.contains('card')) {
+            const q = extractCard(el);
+            if (q.options.length === 0 || seenQids.has(q.question_id)) continue;
+            seenQids.add(q.question_id);
 
             if (currentSupport) {
-                currentSupport.audio = dedupeUrls([...currentSupport.audio, ...pendingAudio, ...wrapperOnlyAudio]);
-                currentSupport.questions.push(...extracted);
-                groups.push(currentSupport);
-                currentSupport = null;
-                pendingAudio = [];
-                pendingImages = [];
+                currentSupport.questions.push(q);
             } else {
+                // Standalone question card (e.g. TOEIC Part 1 / Part 2 where each question has its own audio)
                 groups.push({
-                    support_id: `listening_${groups.length + 1}`,
+                    support_id: q.card_id || `listening_${groups.length + 1}`,
                     passage_text: '',
-                    images: [...pendingImages],
-                    audio: dedupeUrls([...pendingAudio, ...wrapperOnlyAudio]),
-                    questions: extracted,
+                    images: [],
+                    audio: [],
+                    questions: [q],
                 });
-                pendingAudio = [];
-                pendingImages = [];
             }
-        } else if (childAudio.length > 0 || childImgs.length > 0) {
-            // Audio player or visual block placed as a sibling right before the question group
-            pendingAudio = dedupeUrls([...pendingAudio, ...childAudio]);
-            pendingImages = [...pendingImages, ...childImgs];
         }
     }
-
-    // Fallback if cards were directly inside form rather than wrapped
-    if (groups.length === 0) {
-        const cards = Array.from(form.querySelectorAll('.card')).map(extractCard).filter(q => q.options.length > 0);
-        if (cards.length > 0) {
-            groups.push({
-                support_id: 'all',
-                passage_text: '',
-                images: [],
-                audio: [],
-                questions: cards,
-            });
-        }
+    if (currentSupport && currentSupport.questions.length > 0) {
+        groups.push(currentSupport);
     }
 
     // Page-level audio fallback (e.g. a single master audio player outside form or loaded via JS)
