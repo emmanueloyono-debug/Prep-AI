@@ -330,7 +330,7 @@ async def solve_current_exercise(
     return {"title": phase_title, "answered": f"{vres['answered']}/{vres['total']}", "pct": pct, "lines": lines}
 
 
-async def run_exam(match_query: str, model_override: str | None = None, concurrency: int = 4) -> None:
+async def run_exam(match_query: str | None, model_override: str | None = None, concurrency: int = 4) -> None:
     load_dotenv(ENV_FILE)
     api_key = (os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY") or "").strip()
     if not api_key:
@@ -343,10 +343,37 @@ async def run_exam(match_query: str, model_override: str | None = None, concurre
     await asyncio.wait_for(browser.start(), timeout=20)
     cdp = browser._cdp()
 
-    target = solve_listening.pick_target_tab(cdp, match_query)
+    try:
+        target = solve_listening.pick_target_tab(cdp, match_query)
+    except RuntimeError as exc:
+        if match_query and match_query.startswith("id="):
+            # Also try matching just the numeric ID (e.g. user_exam_id=2610854)
+            try:
+                target = solve_listening.pick_target_tab(cdp, match_query.removeprefix("id="))
+            except RuntimeError:
+                target = None
+        else:
+            target = None
+        if target is None:
+            print(f"\n[!] {exc}", flush=True)
+            if sys.stdin.isatty():
+                target = solve_listening.pick_target_tab(cdp, None)
+            else:
+                raise SystemExit(1) from None
+
     target_id = target["targetId"]
     cdp("Target.activateTarget", targetId=target_id)
     sid = cdp("Target.attachToTarget", targetId=target_id, flatten=True)["sessionId"]
+
+    # If the tab is inside a sub-exercise of an exam (user_exam_id=...), return to the exam overview
+    cur_url = str(cdp("Runtime.evaluate", sid, expression="location.href", returnByValue=True).get("result", {}).get("value", ""))
+    if "continue_user_exam" not in cur_url and "user_exam_id=" in cur_url:
+        import re as _re
+        m = _re.search(r"user_exam_id=(\d+)", cur_url)
+        if m:
+            overview_url = f"https://prepmyfuture.com/platform/product_tabs/practice_tab/continue_user_exam?id={m.group(1)}"
+            print(f"[*] Tab is inside an exercise; returning to exam overview: {overview_url}", flush=True)
+            await navigate_and_wait(cdp, sid, overview_url, "document.querySelectorAll('.row.row-list').length > 0")
 
     overview = eval_js(cdp, sid, EXAM_ROWS_JS)
     exam_url = overview["url"]
@@ -393,7 +420,7 @@ async def run_exam(match_query: str, model_override: str | None = None, concurre
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Solve and validate all phases of a PrepMyFuture exam.")
-    parser.add_argument("--match", required=True, help="Substring of the exam tab URL (e.g. id=2610806).")
+    parser.add_argument("--match", help="Substring of the exam tab URL or ID (optional: opens tab picker if omitted).")
     parser.add_argument("--model", help="Optional Gemini model override.")
     parser.add_argument(
         "--concurrency",
