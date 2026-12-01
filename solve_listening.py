@@ -512,12 +512,31 @@ def try_trigger_play_for_audio(cdp: Any, sid: str) -> list[dict[str, str]]:
         return []
 
 
+def dedupe_audio_formats(audio_list: list[dict[str, str]]) -> list[dict[str, str]]:
+    """Prefer .mp3 over duplicate .aac for the same audio stem to halve upload size."""
+    by_stem: dict[str, dict[str, str]] = {}
+    order: list[str] = []
+    for item in audio_list:
+        src = item.get("src", "")
+        if not src:
+            continue
+        base = src.split("?")[0].split("#")[0]
+        stem, ext = os.path.splitext(base)
+        if stem not in by_stem:
+            by_stem[stem] = item
+            order.append(stem)
+        elif ext.lower() == ".mp3":
+            by_stem[stem] = item
+    return [by_stem[s] for s in order]
+
+
 def solve_listening_group_with_gemini(
     client: genai.Client,
     group: dict[str, Any],
     audio_items: list[tuple[str, bytes, str]],
     image_items: list[tuple[str, bytes, str]],
     models: list[str],
+    thinking_level: str | None = None,
 ) -> tuple[list[QuestionDecision], str]:
     prompt_parts: list[Any] = []
     uploaded_names: list[str] = []
@@ -580,35 +599,43 @@ def solve_listening_group_with_gemini(
         for _, data, mime in image_items:
             prompt_parts.append(types.Part.from_bytes(data=data, mime_type=mime))
 
+        effective_thinking = thinking_level or (
+            "LOW" if len(group.get("questions", [])) == 1 and not group.get("passage_text") else "HIGH"
+        )
         last_err = ""
-        for model_name in models:
-            try:
-                cfg_kwargs: dict[str, Any] = {
-                    "response_mime_type": "application/json",
-                    "response_schema": GroupAnswers,
-                    "temperature": 0.0,
-                }
-                if model_name.startswith("gemini-3") or model_name.startswith("gemini-4"):
-                    cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_level="HIGH")
+        for attempt in range(3):
+            if attempt > 0:
+                wait_s = 6 * attempt
+                print(f"  [*] All models busy; waiting {wait_s}s before retry round {attempt + 1}/3...", flush=True)
+                time.sleep(wait_s)
+            for model_name in models:
+                try:
+                    cfg_kwargs: dict[str, Any] = {
+                        "response_mime_type": "application/json",
+                        "response_schema": GroupAnswers,
+                        "temperature": 0.0,
+                    }
+                    if model_name.startswith("gemini-3") or model_name.startswith("gemini-4"):
+                        cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_level=effective_thinking)
 
-                resp = client.models.generate_content(
-                    model=model_name,
-                    contents=prompt_parts,
-                    config=types.GenerateContentConfig(**cfg_kwargs),
-                )
-                parsed = GroupAnswers.model_validate_json(resp.text)
-                return parsed.answers, model_name
-            except Exception as exc:
-                last_err = f"{model_name}: {exc}"
-                msg = str(exc).lower()
-                if any(
-                    k in msg
-                    for k in ("503", "unavailable", "429", "resource_exhausted", "quota", "404", "not_found")
-                ):
-                    print(f"  [!] {model_name} unavailable/busy, trying next model...", flush=True)
+                    resp = client.models.generate_content(
+                        model=model_name,
+                        contents=prompt_parts,
+                        config=types.GenerateContentConfig(**cfg_kwargs),
+                    )
+                    parsed = GroupAnswers.model_validate_json(resp.text)
+                    return parsed.answers, model_name
+                except Exception as exc:
+                    last_err = f"{model_name}: {exc}"
+                    msg = str(exc).lower()
+                    if any(
+                        k in msg
+                        for k in ("503", "unavailable", "429", "resource_exhausted", "quota", "404", "not_found")
+                    ):
+                        print(f"  [!] {model_name} unavailable/busy, trying next model...", flush=True)
+                        continue
+                    print(f"  [!] {model_name} error ({str(exc)[:120]}), trying next model...", flush=True)
                     continue
-                print(f"  [!] {model_name} error ({str(exc)[:120]}), trying next model...", flush=True)
-                continue
 
         raise RuntimeError(f"All models failed for group {group.get('support_id')}: {last_err}")
     finally:
@@ -705,6 +732,8 @@ async def solve_listening_page(
     audio_override: str | None = None,
     submit: bool = False,
     model_override: str | None = None,
+    concurrency: int = 4,
+    thinking_level: str | None = None,
 ) -> None:
     load_dotenv(ENV_FILE)
     api_key = (os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY") or "").strip()
@@ -775,11 +804,15 @@ async def solve_listening_page(
 
     started = time.monotonic()
 
+    # Pre-fetch & deduplicate media for all groups sequentially over CDP
+    prepared: list[tuple[int, dict[str, Any], list[tuple[str, bytes, str]], list[tuple[str, bytes, str]]]] = []
     for idx, grp in enumerate(groups, start=1):
         q_nums = [q["number"] or q["question_id"] for q in grp["questions"]]
-        audio_sources = [audio_override] if audio_override else [a["src"] for a in grp.get("audio", [])]
-        if not audio_sources and page_audio:
-            audio_sources = [a["src"] for a in page_audio]
+        if audio_override:
+            audio_sources = [audio_override]
+        else:
+            raw_audio = grp.get("audio", []) or page_audio
+            audio_sources = [a["src"] for a in dedupe_audio_formats(raw_audio)]
 
         audio_items: list[tuple[str, bytes, str]] = []
         for src in audio_sources:
@@ -801,18 +834,36 @@ async def solve_listening_page(
         img_note = f" + {len(image_items)} image(s)" if image_items else ""
         q_label = f"Q{q_nums[0]}" if len(q_nums) == 1 else f"Q{q_nums[0]}-Q{q_nums[-1]}"
         print(
-            f"[Group {idx}/{len(groups)}] Listening & solving {q_label} "
-            f"({len(audio_items)} audio, {total_kb:.0f} KB{img_note})...",
+            f"[Group {idx}/{len(groups)}] Queued {q_label} "
+            f"({len(audio_items)} audio, {total_kb:.0f} KB{img_note})",
             flush=True,
         )
+        prepared.append((idx, grp, audio_items, image_items))
 
-        decisions, used_model = solve_listening_group_with_gemini(
-            client, grp, audio_items, image_items, active_models
-        )
-        if used_model in active_models and active_models[0] != used_model:
-            active_models.remove(used_model)
-            active_models.insert(0, used_model)
+    # Solve groups concurrently across up to `concurrency` workers
+    sem = asyncio.Semaphore(max(1, concurrency))
+    print(f"\n[*] Solving {len(prepared)} listening group(s) with concurrency={max(1, concurrency)}...\n", flush=True)
 
+    async def solve_one(
+        item: tuple[int, dict[str, Any], list[tuple[str, bytes, str]], list[tuple[str, bytes, str]]]
+    ) -> tuple[int, dict[str, Any], list[QuestionDecision], str]:
+        idx, grp, audio_items, image_items = item
+        async with sem:
+            decisions, used_model = await asyncio.to_thread(
+                solve_listening_group_with_gemini,
+                client,
+                grp,
+                audio_items,
+                image_items,
+                list(active_models),
+                thinking_level,
+            )
+            return idx, grp, decisions, used_model
+
+    solved_items = await asyncio.gather(*(solve_one(item) for item in prepared))
+    solved_items.sort(key=lambda x: x[0])
+
+    for idx, grp, decisions, used_model in solved_items:
         by_qid = {d.question_id: d for d in decisions}
         for q in grp["questions"]:
             dec = by_qid.get(q["question_id"]) or by_qid.get(q["number"])
@@ -827,7 +878,7 @@ async def solve_listening_page(
             cval = click_option_in_tab(cdp, sid, q, chosen_opt)
             status = "OK" if cval.get("ok") else f"ERR:{cval}"
             print(
-                f"  Q{q['number']:>2} -> {dec.chosen_letter} [{status}] | {dec.evidence[:75]}",
+                f"  Q{q['number']:>2} -> {dec.chosen_letter} [{status}] ({used_model}) | {dec.evidence[:70]}",
                 flush=True,
             )
 
@@ -911,6 +962,18 @@ def main() -> None:
         "--model",
         help="Optional audio-capable Gemini model override.",
     )
+    parser.add_argument(
+        "--concurrency",
+        type=int,
+        default=4,
+        help="Number of listening groups to solve in parallel (default: 4).",
+    )
+    parser.add_argument(
+        "--thinking",
+        choices=["LOW", "MEDIUM", "HIGH"],
+        default=None,
+        help="Override Gemini thinking level (default: LOW for 1-question clips, HIGH for multi-question).",
+    )
     args = parser.parse_args()
     asyncio.run(
         solve_listening_page(
@@ -918,6 +981,8 @@ def main() -> None:
             audio_override=args.audio,
             submit=args.submit,
             model_override=args.model,
+            concurrency=args.concurrency,
+            thinking_level=args.thinking,
         )
     )
 

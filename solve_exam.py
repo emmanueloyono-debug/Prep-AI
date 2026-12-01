@@ -169,6 +169,7 @@ async def solve_current_exercise(
     client: genai.Client,
     active_models: list[str],
     phase_title: str,
+    concurrency: int = 4,
 ) -> dict[str, Any]:
     is_listening = bool(
         cdp(
@@ -187,13 +188,10 @@ async def solve_current_exercise(
             raise RuntimeError(data["error"])
         groups = solve_listening.split_per_card_audio_groups(data["groups"])
         total_q = data["questionCount"]
-        print(f"    Mode: LISTENING | {len(groups)} group(s), {total_q} question(s)", flush=True)
+        print(f"    Mode: LISTENING | {len(groups)} group(s), {total_q} question(s) (concurrency={concurrency})", flush=True)
 
+        prepared: list[tuple[int, dict[str, Any], list[tuple[str, bytes, str]], list[tuple[str, bytes, str]]]] = []
         for idx, grp in enumerate(groups, start=1):
-            q_nums = [q["number"] for q in grp["questions"]]
-            q_range = f"Q{q_nums[0]}" if len(q_nums) == 1 else f"Q{q_nums[0]}-Q{q_nums[-1]}"
-
-            # Collect & dedupe audio (.mp3 preferred over duplicate .aac)
             raw_audio: list[dict[str, str]] = list(grp.get("audio", []))
             for q in grp["questions"]:
                 raw_audio.extend(q.get("audio", []))
@@ -221,17 +219,29 @@ async def solve_current_exercise(
                 if loaded:
                     image_items.append((src, loaded[0], loaded[1]))
 
-            print(
-                f"    [{idx}/{len(groups)}] {q_range} ({len(audio_items)} audio, {len(image_items)} img)...",
-                flush=True,
-            )
-            decisions, used_model = solve_listening.solve_listening_group_with_gemini(
-                client, grp, audio_items, image_items, active_models
-            )
-            if used_model in active_models and active_models[0] != used_model:
-                active_models.remove(used_model)
-                active_models.insert(0, used_model)
+            prepared.append((idx, grp, audio_items, image_items))
 
+        sem = asyncio.Semaphore(max(1, concurrency))
+
+        async def solve_one_listen(
+            item: tuple[int, dict[str, Any], list[tuple[str, bytes, str]], list[tuple[str, bytes, str]]]
+        ) -> tuple[int, dict[str, Any], list[Any], str]:
+            idx, grp, audio_items, image_items = item
+            async with sem:
+                decisions, used_model = await asyncio.to_thread(
+                    solve_listening.solve_listening_group_with_gemini,
+                    client,
+                    grp,
+                    audio_items,
+                    image_items,
+                    list(active_models),
+                )
+                return idx, grp, decisions, used_model
+
+        solved_listen = await asyncio.gather(*(solve_one_listen(item) for item in prepared))
+        solved_listen.sort(key=lambda x: x[0])
+
+        for idx, grp, decisions, used_model in solved_listen:
             by_qid = {d.question_id: d for d in decisions}
             for q in grp["questions"]:
                 dec = by_qid.get(q["question_id"]) or by_qid.get(q["number"])
@@ -253,17 +263,24 @@ async def solve_current_exercise(
             raise RuntimeError(data["error"])
         groups = batch_standalone_reading_groups(data["groups"], batch_size=10)
         total_q = data["questionCount"]
-        print(f"    Mode: READING | {len(groups)} batch(es), {total_q} question(s)", flush=True)
+        print(f"    Mode: READING | {len(groups)} batch(es), {total_q} question(s) (concurrency={concurrency})", flush=True)
 
-        for idx, grp in enumerate(groups, start=1):
-            q_nums = [q["number"] for q in grp["questions"]]
-            q_range = f"Q{q_nums[0]}" if len(q_nums) == 1 else f"Q{q_nums[0]}-Q{q_nums[-1]}"
-            print(f"    [{idx}/{len(groups)}] {q_range} ({len(grp['passage_text'])} chars)...", flush=True)
-            decisions, used_model = solve_page.solve_group_with_gemini(client, grp, active_models)
-            if used_model in active_models and active_models[0] != used_model:
-                active_models.remove(used_model)
-                active_models.insert(0, used_model)
+        sem = asyncio.Semaphore(max(1, concurrency))
 
+        async def solve_one_read(idx: int, grp: dict[str, Any]) -> tuple[int, dict[str, Any], list[Any], str]:
+            async with sem:
+                decisions, used_model = await asyncio.to_thread(
+                    solve_page.solve_group_with_gemini,
+                    client,
+                    grp,
+                    list(active_models),
+                )
+                return idx, grp, decisions, used_model
+
+        solved_read = await asyncio.gather(*(solve_one_read(idx, grp) for idx, grp in enumerate(groups, start=1)))
+        solved_read.sort(key=lambda x: x[0])
+
+        for idx, grp, decisions, used_model in solved_read:
             by_qid = {d.question_id: d for d in decisions}
             for q in grp["questions"]:
                 dec = by_qid.get(q["question_id"]) or by_qid.get(q["number"])
@@ -313,7 +330,7 @@ async def solve_current_exercise(
     return {"title": phase_title, "answered": f"{vres['answered']}/{vres['total']}", "pct": pct, "lines": lines}
 
 
-async def run_exam(match_query: str, model_override: str | None = None) -> None:
+async def run_exam(match_query: str, model_override: str | None = None, concurrency: int = 4) -> None:
     load_dotenv(ENV_FILE)
     api_key = (os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY") or "").strip()
     if not api_key:
@@ -355,7 +372,7 @@ async def run_exam(match_query: str, model_override: str | None = None) -> None:
             phase_url,
             "document.querySelectorAll('.answer-label, input[type=radio]').length > 0",
         )
-        res = await solve_current_exercise(cdp, sid, client, active_models, p["title"])
+        res = await solve_current_exercise(cdp, sid, client, active_models, p["title"], concurrency=concurrency)
         results_summary.append(res)
 
         print(f"    Returning to exam overview...", flush=True)
@@ -378,8 +395,14 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Solve and validate all phases of a PrepMyFuture exam.")
     parser.add_argument("--match", required=True, help="Substring of the exam tab URL (e.g. id=2610806).")
     parser.add_argument("--model", help="Optional Gemini model override.")
+    parser.add_argument(
+        "--concurrency",
+        type=int,
+        default=4,
+        help="Number of question groups to solve in parallel (default: 4).",
+    )
     args = parser.parse_args()
-    asyncio.run(run_exam(args.match, model_override=args.model))
+    asyncio.run(run_exam(args.match, model_override=args.model, concurrency=args.concurrency))
 
 
 if __name__ == "__main__":
