@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>AI Browser Agent - Live Demo Quiz</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 640px; margin: 40px auto; padding: 0 20px; background: #f8fafc; color: #0f172a; }
+    .card { background: white; border-radius: 12px; padding: 24px; box-shadow: 0 4px 16px rgba(0,0,0,0.08); }
+    .question { margin-bottom: 20px; }
+    label { display: block; margin: 6px 0; cursor: pointer; }
+    input[type="text"] { width: 100%; padding: 8px 10px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 15px; box-sizing: border-box; }
+    button { background: #2563eb; color: white; border: none; padding: 10px 20px; border-radius: 8px; font-size: 15px; cursor: pointer; }
+    button:hover { background: #1d4ed8; }
+    #result { margin-top: 20px; font-size: 18px; font-weight: 700; color: #15803d; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>AI Browser Agent Live Test</h1>
+    <form id="quizForm">
+      <div class="question">
+        <p><strong>1. What is the capital of France?</strong></p>
+        <label><input type="radio" name="q1" value="Madrid" /> Madrid</label>
+        <label><input type="radio" name="q1" value="Paris" /> Paris</label>
+        <label><input type="radio" name="q1" value="Berlin" /> Berlin</label>
+      </div>
+      <div class="question">
+        <p><strong>2. What is 12 x 8?</strong></p>
+        <label><input type="radio" name="q2" value="84" /> 84</label>
+        <label><input type="radio" name="q2" value="96" /> 96</label>
+        <label><input type="radio" name="q2" value="108" /> 108</label>
+      </div>
+      <div class="question">
+        <p><strong>3. Type the chemical symbol for water:</strong></p>
+        <input type="text" id="q3" name="q3" placeholder="Your answer" />
+      </div>
+      <button type="submit" id="submitBtn">Submit Answers</button>
+    </form>
+    <div id="result" aria-live="polite"></div>
+  </div>
+  <script>
+    document.getElementById("quizForm").addEventListener("submit", function (e) {
+      e.preventDefault();
+      let score = 0;
+      const q1 = document.querySelector('input[name="q1"]:checked')?.value;
+      const q2 = document.querySelector('input[name="q2"]:checked')?.value;
+      const q3 = (document.getElementById("q3").value || "").trim().toUpperCase();
+      if (q1 === "Paris") score++;
+      if (q2 === "96") score++;
+      if (q3 === "H2O") score++;
+      document.getElementById("result").textContent = "Quiz Submitted! Score: " + score + "/3";
+    });
+  </script>
+</body>
+</html>

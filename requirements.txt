@@ -1,0 +1,4 @@
+browser-use>=1.0.9
+google-genai>=2.34.0
+pydantic>=2.14.0
+python-dotenv>=1.2.0
