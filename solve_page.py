@@ -14,6 +14,7 @@ import argparse
 import asyncio
 import json
 import mimetypes
+import random
 import os
 import sys
 import time
@@ -201,11 +202,13 @@ def solve_group_with_gemini(
         if part is not None:
             prompt_parts.append(part)
 
+    is_standalone = not passage and not group.get("images")
+    thinking_lvl = "LOW" if is_standalone else "HIGH"
     last_err = ""
-    for attempt in range(3):
+    for attempt in range(5):
         if attempt > 0:
-            wait_s = 6 * attempt
-            print(f"  [*] All models busy; waiting {wait_s}s before retry round {attempt + 1}/3...", flush=True)
+            wait_s = min(30, 4 * (2 ** (attempt - 1))) + random.uniform(0.5, 2.5)
+            print(f"  [*] All models busy; waiting {wait_s:.1f}s before retry round {attempt + 1}/5...", flush=True)
             time.sleep(wait_s)
         for model_name in models:
             try:
@@ -215,7 +218,7 @@ def solve_group_with_gemini(
                     "temperature": 0.0,
                 }
                 if model_name.startswith("gemini-3") or model_name.startswith("gemini-4"):
-                    cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_level="HIGH")
+                    cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_level=thinking_lvl)
 
                 resp = client.models.generate_content(
                     model=model_name,

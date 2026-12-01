@@ -169,7 +169,7 @@ async def solve_current_exercise(
     client: genai.Client,
     active_models: list[str],
     phase_title: str,
-    concurrency: int = 4,
+    concurrency: int = 2,
 ) -> dict[str, Any]:
     is_listening = bool(
         cdp(
@@ -228,15 +228,19 @@ async def solve_current_exercise(
         ) -> tuple[int, dict[str, Any], list[Any], str]:
             idx, grp, audio_items, image_items = item
             async with sem:
-                decisions, used_model = await asyncio.to_thread(
-                    solve_listening.solve_listening_group_with_gemini,
-                    client,
-                    grp,
-                    audio_items,
-                    image_items,
-                    list(active_models),
-                )
-                return idx, grp, decisions, used_model
+                try:
+                    decisions, used_model = await asyncio.to_thread(
+                        solve_listening.solve_listening_group_with_gemini,
+                        client,
+                        grp,
+                        audio_items,
+                        image_items,
+                        list(active_models),
+                    )
+                    return idx, grp, decisions, used_model
+                except Exception as exc:
+                    print(f"      [!] Group {idx} failed after retries ({str(exc)[:100]}); skipping.", flush=True)
+                    return idx, grp, [], "failed"
 
         solved_listen = await asyncio.gather(*(solve_one_listen(item) for item in prepared))
         solved_listen.sort(key=lambda x: x[0])
@@ -269,13 +273,17 @@ async def solve_current_exercise(
 
         async def solve_one_read(idx: int, grp: dict[str, Any]) -> tuple[int, dict[str, Any], list[Any], str]:
             async with sem:
-                decisions, used_model = await asyncio.to_thread(
-                    solve_page.solve_group_with_gemini,
-                    client,
-                    grp,
-                    list(active_models),
-                )
-                return idx, grp, decisions, used_model
+                try:
+                    decisions, used_model = await asyncio.to_thread(
+                        solve_page.solve_group_with_gemini,
+                        client,
+                        grp,
+                        list(active_models),
+                    )
+                    return idx, grp, decisions, used_model
+                except Exception as exc:
+                    print(f"      [!] Batch {idx} failed after retries ({str(exc)[:100]}); skipping.", flush=True)
+                    return idx, grp, [], "failed"
 
         solved_read = await asyncio.gather(*(solve_one_read(idx, grp) for idx, grp in enumerate(groups, start=1)))
         solved_read.sort(key=lambda x: x[0])
@@ -330,7 +338,7 @@ async def solve_current_exercise(
     return {"title": phase_title, "answered": f"{vres['answered']}/{vres['total']}", "pct": pct, "lines": lines}
 
 
-async def run_exam(match_query: str | None, model_override: str | None = None, concurrency: int = 4) -> None:
+async def run_exam(match_query: str | None, model_override: str | None = None, concurrency: int = 2) -> None:
     load_dotenv(ENV_FILE)
     api_key = (os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY") or "").strip()
     if not api_key:
@@ -425,8 +433,8 @@ def main() -> None:
     parser.add_argument(
         "--concurrency",
         type=int,
-        default=4,
-        help="Number of question groups to solve in parallel (default: 4).",
+        default=2,
+        help="Number of question groups to solve in parallel (default: 2).",
     )
     args = parser.parse_args()
     asyncio.run(run_exam(args.match, model_override=args.model, concurrency=args.concurrency))

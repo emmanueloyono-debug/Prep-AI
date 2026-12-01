@@ -20,6 +20,7 @@ import base64
 import json
 import mimetypes
 import os
+import random
 import sys
 import tempfile
 import time
@@ -603,10 +604,10 @@ def solve_listening_group_with_gemini(
             "LOW" if len(group.get("questions", [])) == 1 and not group.get("passage_text") else "HIGH"
         )
         last_err = ""
-        for attempt in range(3):
+        for attempt in range(5):
             if attempt > 0:
-                wait_s = 6 * attempt
-                print(f"  [*] All models busy; waiting {wait_s}s before retry round {attempt + 1}/3...", flush=True)
+                wait_s = min(30, 4 * (2 ** (attempt - 1))) + random.uniform(0.5, 2.5)
+                print(f"  [*] All models busy; waiting {wait_s:.1f}s before retry round {attempt + 1}/5...", flush=True)
                 time.sleep(wait_s)
             for model_name in models:
                 try:
@@ -732,7 +733,7 @@ async def solve_listening_page(
     audio_override: str | None = None,
     submit: bool = False,
     model_override: str | None = None,
-    concurrency: int = 4,
+    concurrency: int = 2,
     thinking_level: str | None = None,
 ) -> None:
     load_dotenv(ENV_FILE)
@@ -965,8 +966,8 @@ def main() -> None:
     parser.add_argument(
         "--concurrency",
         type=int,
-        default=4,
-        help="Number of listening groups to solve in parallel (default: 4).",
+        default=2,
+        help="Number of listening groups to solve in parallel (default: 2).",
     )
     parser.add_argument(
         "--thinking",
