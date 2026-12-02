@@ -240,6 +240,10 @@ def solve_listening_with_groq(
     return solve_reading_with_groq(groq_clients, combined_prompt, img_pairs)
 
 
+# Cooldown map: (key_index, model_name) -> monotonic timestamp when eligible again
+_GOOGLE_COOLDOWN: dict[tuple[int, str], float] = {}
+
+
 def run_google_with_rotation(
     google_clients: list[genai.Client],
     models: list[str],
@@ -249,16 +253,18 @@ def run_google_with_rotation(
     retries: int = 3,
     label: str = "group",
 ) -> tuple[list[QuestionDecision], str]:
-    """Try every (Google key, model) pair with jittered backoff before raising."""
-    last_err = ""
+    """Try every eligible (Google key, model) pair with cooldown tracking and jittered backoff."""
+    last_err = "all Google keys/models are currently on cooldown"
     for attempt in range(retries):
-        if attempt > 0:
-            wait_s = min(20, 3 * (2 ** (attempt - 1))) + random.uniform(0.5, 2.0)
-            print(f"  [*] All Google keys/models busy; waiting {wait_s:.1f}s (retry {attempt + 1}/{retries})...", flush=True)
-            time.sleep(wait_s)
+        now = time.monotonic()
+        tried_any = False
 
         for model_name in models:
             for k_idx, client in enumerate(google_clients, start=1):
+                cd_until = _GOOGLE_COOLDOWN.get((k_idx, model_name), 0.0)
+                if now < cd_until:
+                    continue
+                tried_any = True
                 try:
                     cfg_kwargs: dict[str, Any] = {
                         "response_mime_type": "application/json",
@@ -279,9 +285,20 @@ def run_google_with_rotation(
                 except Exception as exc:
                     last_err = f"{model_name}#k{k_idx}: {exc}"
                     msg = str(exc).lower()
-                    if any(k in msg for k in ("503", "unavailable", "429", "resource_exhausted", "quota", "404", "not_found")):
+                    if any(k in msg for k in ("429", "resource_exhausted", "quota", "404", "not_found")):
+                        _GOOGLE_COOLDOWN[(k_idx, model_name)] = time.monotonic() + 300.0
+                        continue
+                    if any(k in msg for k in ("503", "unavailable", "504", "deadline")):
+                        _GOOGLE_COOLDOWN[(k_idx, model_name)] = time.monotonic() + 45.0
                         continue
                     print(f"  [!] {model_name}#k{k_idx} error ({str(exc)[:90]}), trying next...", flush=True)
                     continue
+
+        if not tried_any:
+            break
+        if attempt + 1 < retries:
+            wait_s = min(20, 3 * (2 ** attempt)) + random.uniform(0.5, 2.0)
+            print(f"  [*] All Google keys/models busy; waiting {wait_s:.1f}s (retry {attempt + 2}/{retries})...", flush=True)
+            time.sleep(wait_s)
 
     raise RuntimeError(f"All Google keys/models failed for {label}: {last_err}")

@@ -620,7 +620,7 @@ def solve_listening_group_with_gemini(
                     models,
                     prompt_parts,
                     effective_thinking,
-                    retries=2 if groq_clients else 4,
+                    retries=1 if groq_clients else 4,
                     label=str(group.get("support_id") or "listening"),
                 )
             except Exception as exc:

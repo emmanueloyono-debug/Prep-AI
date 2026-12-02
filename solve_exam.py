@@ -233,11 +233,13 @@ async def solve_current_exercise(
                 try:
                     decisions, used_model = await asyncio.to_thread(
                         solve_listening.solve_listening_group_with_gemini,
-                        client,
+                        google_clients,
                         grp,
                         audio_items,
                         image_items,
                         list(active_models),
+                        None,
+                        groq_clients,
                     )
                     return idx, grp, decisions, used_model
                 except Exception as exc:
@@ -262,7 +264,7 @@ async def solve_current_exercise(
                     continue
                 cval = solve_listening.click_option_in_tab(cdp, sid, q, chosen_opt)
                 status = "OK" if cval.get("ok") else f"ERR:{cval}"
-                print(f"      Q{q['number']:>2} -> {dec.chosen_letter} [{status}] | {dec.evidence[:65]}", flush=True)
+                print(f"      Q{q['number']:>2} -> {dec.chosen_letter} [{status}] ({used_model}) | {dec.evidence[:60]}", flush=True)
     else:
         data = eval_js(cdp, sid, solve_page.EXTRACT_JS)
         if "error" in data:
@@ -278,9 +280,10 @@ async def solve_current_exercise(
                 try:
                     decisions, used_model = await asyncio.to_thread(
                         solve_page.solve_group_with_gemini,
-                        client,
+                        google_clients,
                         grp,
                         list(active_models),
+                        groq_clients,
                     )
                     return idx, grp, decisions, used_model
                 except Exception as exc:
@@ -305,10 +308,13 @@ async def solve_current_exercise(
                     continue
                 cval = click_reading_selection(cdp, sid, q, chosen_opt)
                 status = "OK" if cval.get("ok") else f"ERR:{cval}"
-                print(f"      Q{q['number']:>2} -> {dec.chosen_letter} [{status}] | {dec.evidence[:65]}", flush=True)
+                print(f"      Q{q['number']:>2} -> {dec.chosen_letter} [{status}] ({used_model}) | {dec.evidence[:60]}", flush=True)
 
     vres = eval_js(cdp, sid, VERIFY_ANSWERS_JS)
     print(f"    Verification: {vres['answered']}/{vres['total']} answered (unanswered: {len(vres['unanswered'])})", flush=True)
+
+    if vres["total"] > 0 and vres["answered"] == 0:
+        raise RuntimeError(f"0/{vres['total']} questions answered for '{phase_title}'; refusing to click Validate.")
 
     sres = eval_js(cdp, sid, SUBMIT_JS)
     print(f"    Clicked Validate: {sres}", flush=True)

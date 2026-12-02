@@ -226,7 +226,7 @@ def solve_group_with_gemini(
                 models,
                 prompt_parts,
                 thinking_lvl,
-                retries=2 if groq_clients else 4,
+                retries=1 if groq_clients else 4,
                 label=str(group.get("support_id") or "group"),
             )
         except Exception as exc:
