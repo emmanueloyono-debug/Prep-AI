@@ -11,6 +11,7 @@ Supports:
 from __future__ import annotations
 
 import base64
+import concurrent.futures
 import io
 import json
 import os
@@ -29,13 +30,18 @@ from pydantic import BaseModel, Field
 PROJECT_DIR = Path(__file__).resolve().parent
 ENV_FILE = PROJECT_DIR / ".env"
 
-GOOGLE_MODELS = [
+GOOGLE_AUDIO_MODELS = [
     "gemini-4-hydrogen",
     "gemini-3.8-flash",
     "gemini-3.5-flash-lite",
     "gemini-3-flash-preview",
     "gemini-3.1-flash-lite",
+    "gemini-3.1-flash-lite-preview",
     "gemini-3.6-flash",
+]
+
+GOOGLE_MODELS = [
+    *GOOGLE_AUDIO_MODELS,
     "gemma-4-31b-it",
     "gemma-4-26b-a4b-it",
 ]
@@ -285,7 +291,10 @@ def run_google_with_rotation(
                 except Exception as exc:
                     last_err = f"{model_name}#k{k_idx}: {exc}"
                     msg = str(exc).lower()
-                    if any(k in msg for k in ("429", "resource_exhausted", "quota", "404", "not_found")):
+                    if any(k in msg for k in ("403", "permission_denied", "404", "not_found", "modality is not enabled")):
+                        _GOOGLE_COOLDOWN[(k_idx, model_name)] = time.monotonic() + 3600.0
+                        continue
+                    if any(k in msg for k in ("429", "resource_exhausted", "quota")):
                         _GOOGLE_COOLDOWN[(k_idx, model_name)] = time.monotonic() + 300.0
                         continue
                     if any(k in msg for k in ("503", "unavailable", "504", "deadline")):
@@ -295,10 +304,71 @@ def run_google_with_rotation(
                     continue
 
         if not tried_any:
-            break
+            # Clear short 503 cooldowns if nothing was eligible, then wait briefly before retrying
+            now2 = time.monotonic()
+            for k in list(_GOOGLE_COOLDOWN.keys()):
+                if _GOOGLE_COOLDOWN[k] - now2 <= 60.0:
+                    del _GOOGLE_COOLDOWN[k]
         if attempt + 1 < retries:
-            wait_s = min(20, 3 * (2 ** attempt)) + random.uniform(0.5, 2.0)
+            wait_s = min(25, 4 * (2 ** attempt)) + random.uniform(0.5, 2.5)
             print(f"  [*] All Google keys/models busy; waiting {wait_s:.1f}s (retry {attempt + 2}/{retries})...", flush=True)
             time.sleep(wait_s)
 
     raise RuntimeError(f"All Google keys/models failed for {label}: {last_err}")
+def preflight_google_models(
+    google_clients: list[genai.Client],
+    models: list[str],
+    *,
+    timeout_s: float = 12.0,
+) -> list[str]:
+    """Run a fast tiny-text preflight across all (key, model) pairs so large audio/image
+    payloads are never uploaded to 403/404/429 endpoints. Returns models ordered with
+    currently-responding OK models first."""
+    if not google_clients or not models:
+        return list(models)
+
+    print(f"[*] Running quick Gemini preflight ({len(google_clients)} key(s) x {len(models)} model(s))...", flush=True)
+    probe_clients = [
+        genai.Client(api_key=c._api_client.api_key, http_options=types.HttpOptions(timeout=int(timeout_s * 1000)))
+        for c in google_clients
+    ]
+
+    def _probe(k_idx: int, client: genai.Client, m: str) -> tuple[int, str, str]:
+        try:
+            client.models.generate_content(model=m, contents="OK")
+            return (k_idx, m, "OK")
+        except Exception as exc:
+            return (k_idx, m, str(exc).lower())
+
+    ok_models: list[str] = []
+    busy_models: list[str] = []
+    results: dict[tuple[int, str], str] = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(12, len(probe_clients) * len(models))) as ex:
+        futs = [
+            ex.submit(_probe, k_idx, client, m)
+            for k_idx, client in enumerate(probe_clients, start=1)
+            for m in models
+        ]
+        for fut in concurrent.futures.as_completed(futs):
+            k_idx, m, status = fut.result()
+            results[(k_idx, m)] = status
+            now = time.monotonic()
+            if status == "OK":
+                _GOOGLE_COOLDOWN.pop((k_idx, m), None)
+            elif any(k in status for k in ("403", "permission_denied", "404", "not_found")):
+                _GOOGLE_COOLDOWN[(k_idx, m)] = now + 3600.0
+            elif any(k in status for k in ("429", "resource_exhausted", "quota")):
+                _GOOGLE_COOLDOWN[(k_idx, m)] = now + 300.0
+
+    for m in models:
+        statuses = [results.get((k_idx, m), "") for k_idx in range(1, len(google_clients) + 1)]
+        if any(s == "OK" for s in statuses):
+            ok_models.append(m)
+        elif any(any(k in s for k in ("503", "unavailable", "504", "deadline", "timed out")) for s in statuses):
+            busy_models.append(m)
+
+    ordered = ok_models + [m for m in busy_models if m not in ok_models]
+    if not ordered:
+        ordered = list(models)
+    print(f"[*] Preflight ready — live models: {', '.join(ok_models) or 'none (retrying busy)'}", flush=True)
+    return ordered

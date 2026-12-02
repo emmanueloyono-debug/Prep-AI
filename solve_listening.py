@@ -732,7 +732,7 @@ async def solve_listening_page(
     google_keys, groq_keys = llm_router.load_api_keys(ENV_FILE)
     if not google_keys and not groq_keys:
         raise RuntimeError(f"No GOOGLE_API_KEY or GROQ_API_KEY found in {ENV_FILE}")
-    print(f"[*] Loaded {len(google_keys)} Google key(s) and {len(groq_keys)} Groq key(s).", flush=True)
+    print(f"[*] Loaded {len(google_keys)} Google Gemini key(s) (Gemini-only mode).", flush=True)
 
     from browser_use import Browser
 
@@ -781,9 +781,9 @@ async def solve_listening_page(
     )
 
     google_clients = llm_router.make_google_clients(google_keys, timeout_ms=120000)
-    groq_clients = llm_router.make_groq_clients(groq_keys, timeout_s=60.0)
-    models = [model_override] if model_override else list(llm_router.GOOGLE_MODELS)
-    active_models = list(models)
+    groq_clients: list[Any] = []  # Gemini-only mode by default
+    models = [model_override] if model_override else list(llm_router.GOOGLE_AUDIO_MODELS)
+    active_models = llm_router.preflight_google_models(google_clients, models)
 
     # Cache fetched media so a shared page-level audio track is only downloaded once
     media_cache: dict[tuple[str, str], tuple[bytes, str] | None] = {}
@@ -844,17 +844,21 @@ async def solve_listening_page(
     ) -> tuple[int, dict[str, Any], list[QuestionDecision], str]:
         idx, grp, audio_items, image_items = item
         async with sem:
-            decisions, used_model = await asyncio.to_thread(
-                solve_listening_group_with_gemini,
-                google_clients,
-                grp,
-                audio_items,
-                image_items,
-                list(active_models),
-                thinking_level,
-                groq_clients,
-            )
-            return idx, grp, decisions, used_model
+            try:
+                decisions, used_model = await asyncio.to_thread(
+                    solve_listening_group_with_gemini,
+                    google_clients,
+                    grp,
+                    audio_items,
+                    image_items,
+                    list(active_models),
+                    thinking_level,
+                    groq_clients,
+                )
+                return idx, grp, decisions, used_model
+            except Exception as exc:
+                print(f"  [!] Group {idx} failed after retries ({str(exc)[:100]}); skipping.", flush=True)
+                return idx, grp, [], "failed"
 
     solved_items = await asyncio.gather(*(solve_one(item) for item in prepared))
     solved_items.sort(key=lambda x: x[0])
@@ -909,6 +913,8 @@ async def solve_listening_page(
     print(f"[*] Current URL still locked at: {vres['url']}", flush=True)
 
     if submit:
+        if vres["total"] > 0 and vres["answered"] == 0:
+            raise RuntimeError(f"0/{vres['total']} questions answered; refusing to click Validate.")
         if vres["unanswered"]:
             print(f"[!] Warning: {len(vres['unanswered'])} unanswered inputs: {vres['unanswered']}", flush=True)
         print("[*] Clicking Validate/Submit button...", flush=True)

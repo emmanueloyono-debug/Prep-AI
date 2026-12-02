@@ -248,7 +248,7 @@ async def solve_attached_page(
     google_keys, groq_keys = llm_router.load_api_keys(ENV_FILE)
     if not google_keys and not groq_keys:
         raise RuntimeError(f"No GOOGLE_API_KEY or GROQ_API_KEY found in {ENV_FILE}")
-    print(f"[*] Loaded {len(google_keys)} Google key(s) and {len(groq_keys)} Groq key(s).", flush=True)
+    print(f"[*] Loaded {len(google_keys)} Google Gemini key(s) (Gemini-only mode).", flush=True)
 
     from browser_use import Browser
 
@@ -280,10 +280,9 @@ async def solve_attached_page(
     print(f"[*] Extracted {len(groups)} passage group(s), {total_q} total question(s).\n", flush=True)
 
     google_clients = llm_router.make_google_clients(google_keys, timeout_ms=60000)
-    groq_clients = llm_router.make_groq_clients(groq_keys, timeout_s=60.0)
+    groq_clients: list[Any] = []  # Gemini-only mode by default
     models = [model_override] if model_override else list(llm_router.GOOGLE_MODELS)
-    # Keep working model at the front once found
-    active_models = list(models)
+    active_models = llm_router.preflight_google_models(google_clients, models)
 
     all_selections: list[dict[str, str]] = []
     started = time.monotonic()

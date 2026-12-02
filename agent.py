@@ -303,10 +303,6 @@ async def run_agent(
         (f"{m}#k{k_idx}", ChatGoogle(model=m, api_key=gkey))
         for m in model_candidates
         for k_idx, gkey in enumerate(google_keys, start=1)
-    ] + [
-        (f"groq:{gm}#k{k_idx}", ChatOpenAI(model=gm, base_url="https://api.groq.com/openai/v1", api_key=qkey))
-        for gm in llm_router.GROQ_TEXT_MODELS
-        for k_idx, qkey in enumerate(groq_keys, start=1)
     ]
 
     try:
