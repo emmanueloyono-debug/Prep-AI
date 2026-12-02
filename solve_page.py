@@ -36,7 +36,9 @@ MODEL_CANDIDATES = [
     "gemini-3.5-flash-lite",
     "gemini-3-flash-preview",
     "gemini-3.1-flash-lite",
+    "gemini-3.6-flash",
     "gemma-4-31b-it",
+    "gemma-4-26b-a4b-it",
 ]
 
 
@@ -295,7 +297,11 @@ async def solve_attached_page(
             f"({len(grp['passage_text'])} chars{img_note})...",
             flush=True,
         )
-        decisions, used_model = solve_group_with_gemini(client, grp, active_models)
+        try:
+            decisions, used_model = solve_group_with_gemini(client, grp, active_models)
+        except Exception as exc:
+            print(f"  [!] Group {idx} failed after retries ({str(exc)[:100]}); skipping.", flush=True)
+            continue
         if used_model in active_models and active_models[0] != used_model:
             active_models.remove(used_model)
             active_models.insert(0, used_model)
