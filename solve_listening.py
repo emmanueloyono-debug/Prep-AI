@@ -33,6 +33,8 @@ from google import genai
 from google.genai import types
 from pydantic import BaseModel, Field
 
+import llm_router
+
 PROJECT_DIR = Path(__file__).resolve().parent
 ENV_FILE = PROJECT_DIR / ".env"
 INTERNAL_PREFIXES = ("chrome://", "chrome-extension://", "devtools://", "about:", "edge://")
@@ -535,12 +537,13 @@ def dedupe_audio_formats(audio_list: list[dict[str, str]]) -> list[dict[str, str
 
 
 def solve_listening_group_with_gemini(
-    client: genai.Client,
+    client_or_clients: genai.Client | list[genai.Client],
     group: dict[str, Any],
     audio_items: list[tuple[str, bytes, str]],
     image_items: list[tuple[str, bytes, str]],
     models: list[str],
     thinking_level: str | None = None,
+    groq_clients: list[Any] | None = None,
 ) -> tuple[list[QuestionDecision], str]:
     prompt_parts: list[Any] = []
     uploaded_names: list[str] = []
@@ -593,61 +596,48 @@ def solve_listening_group_with_gemini(
 
     prompt_parts.append(header)
 
+    google_clients = client_or_clients if isinstance(client_or_clients, list) else [client_or_clients]
+    effective_thinking = thinking_level or (
+        "LOW" if len(group.get("questions", [])) == 1 and not group.get("passage_text") else "HIGH"
+    )
+    google_err = None
+    file_client = google_clients[0] if google_clients else None
+
     try:
-        for _, data, mime in audio_items:
-            item, uploaded_name = build_audio_gemini_input(client, data, mime)
-            prompt_parts.append(item)
-            if uploaded_name:
-                uploaded_names.append(uploaded_name)
+        if google_clients:
+            for _, data, mime in audio_items:
+                item, uploaded_name = build_audio_gemini_input(file_client, data, mime)
+                prompt_parts.append(item)
+                if uploaded_name:
+                    uploaded_names.append(uploaded_name)
 
-        for _, data, mime in image_items:
-            prompt_parts.append(types.Part.from_bytes(data=data, mime_type=mime))
+            for _, data, mime in image_items:
+                prompt_parts.append(types.Part.from_bytes(data=data, mime_type=mime))
 
-        effective_thinking = thinking_level or (
-            "LOW" if len(group.get("questions", [])) == 1 and not group.get("passage_text") else "HIGH"
-        )
-        last_err = ""
-        for attempt in range(5):
-            if attempt > 0:
-                wait_s = min(30, 4 * (2 ** (attempt - 1))) + random.uniform(0.5, 2.5)
-                print(f"  [*] All models busy; waiting {wait_s:.1f}s before retry round {attempt + 1}/5...", flush=True)
-                time.sleep(wait_s)
-            for model_name in models:
-                try:
-                    cfg_kwargs: dict[str, Any] = {
-                        "response_mime_type": "application/json",
-                        "response_schema": GroupAnswers,
-                        "temperature": 0.0,
-                    }
-                    if model_name.startswith("gemini-3") or model_name.startswith("gemini-4"):
-                        cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_level=effective_thinking)
-
-                    resp = client.models.generate_content(
-                        model=model_name,
-                        contents=prompt_parts,
-                        config=types.GenerateContentConfig(**cfg_kwargs),
-                    )
-                    parsed = GroupAnswers.model_validate_json(resp.text)
-                    return parsed.answers, model_name
-                except Exception as exc:
-                    last_err = f"{model_name}: {exc}"
-                    msg = str(exc).lower()
-                    if any(
-                        k in msg
-                        for k in ("503", "unavailable", "429", "resource_exhausted", "quota", "404", "not_found")
-                    ):
-                        print(f"  [!] {model_name} unavailable/busy, trying next model...", flush=True)
-                        continue
-                    print(f"  [!] {model_name} error ({str(exc)[:120]}), trying next model...", flush=True)
-                    continue
-
-        raise RuntimeError(f"All models failed for group {group.get('support_id')}: {last_err}")
-    finally:
-        for name in uploaded_names:
             try:
-                client.files.delete(name=name)
-            except Exception:
-                pass
+                return llm_router.run_google_with_rotation(
+                    google_clients,
+                    models,
+                    prompt_parts,
+                    effective_thinking,
+                    retries=2 if groq_clients else 4,
+                    label=str(group.get("support_id") or "listening"),
+                )
+            except Exception as exc:
+                google_err = exc
+
+        if groq_clients:
+            print(f"  [*] Switching to Groq Whisper+LLM fallback for {group.get('support_id')}...", flush=True)
+            return llm_router.solve_listening_with_groq(groq_clients, header, audio_items, image_items)
+
+        raise google_err or RuntimeError(f"No Google or Groq API keys configured for {group.get('support_id')}")
+    finally:
+        if file_client is not None:
+            for name in uploaded_names:
+                try:
+                    file_client.files.delete(name=name)
+                except Exception:
+                    pass
 
 
 def split_per_card_audio_groups(groups: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -739,10 +729,10 @@ async def solve_listening_page(
     concurrency: int = 2,
     thinking_level: str | None = None,
 ) -> None:
-    load_dotenv(ENV_FILE)
-    api_key = (os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY") or "").strip()
-    if not api_key:
-        raise RuntimeError(f"GOOGLE_API_KEY is not set in {ENV_FILE}")
+    google_keys, groq_keys = llm_router.load_api_keys(ENV_FILE)
+    if not google_keys and not groq_keys:
+        raise RuntimeError(f"No GOOGLE_API_KEY or GROQ_API_KEY found in {ENV_FILE}")
+    print(f"[*] Loaded {len(google_keys)} Google key(s) and {len(groq_keys)} Groq key(s).", flush=True)
 
     from browser_use import Browser
 
@@ -790,8 +780,9 @@ async def solve_listening_page(
         flush=True,
     )
 
-    client = genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=120000))
-    models = [model_override] if model_override else list(MODEL_CANDIDATES)
+    google_clients = llm_router.make_google_clients(google_keys, timeout_ms=120000)
+    groq_clients = llm_router.make_groq_clients(groq_keys, timeout_s=60.0)
+    models = [model_override] if model_override else list(llm_router.GOOGLE_MODELS)
     active_models = list(models)
 
     # Cache fetched media so a shared page-level audio track is only downloaded once
@@ -855,12 +846,13 @@ async def solve_listening_page(
         async with sem:
             decisions, used_model = await asyncio.to_thread(
                 solve_listening_group_with_gemini,
-                client,
+                google_clients,
                 grp,
                 audio_items,
                 image_items,
                 list(active_models),
                 thinking_level,
+                groq_clients,
             )
             return idx, grp, decisions, used_model
 

@@ -27,6 +27,8 @@ from google import genai
 from google.genai import types
 from pydantic import BaseModel, Field
 
+import llm_router
+
 PROJECT_DIR = Path(__file__).resolve().parent
 ENV_FILE = PROJECT_DIR / ".env"
 
@@ -153,7 +155,7 @@ EXTRACT_JS = r"""(() => {
 })()"""
 
 
-def fetch_image_part(url: str) -> types.Part | None:
+def fetch_image_bytes(url: str) -> tuple[bytes, str] | None:
     try:
         req = urllib.request.Request(
             url,
@@ -165,16 +167,22 @@ def fetch_image_part(url: str) -> types.Part | None:
             if not ctype or not ctype.startswith("image/"):
                 guessed, _ = mimetypes.guess_type(url)
                 ctype = guessed or "image/png"
-            return types.Part.from_bytes(data=data, mime_type=ctype)
+            return data, ctype
     except Exception as exc:
         print(f"  [!] Could not fetch passage image {url}: {exc}", flush=True)
         return None
 
 
+def fetch_image_part(url: str) -> types.Part | None:
+    res = fetch_image_bytes(url)
+    return types.Part.from_bytes(data=res[0], mime_type=res[1]) if res else None
+
+
 def solve_group_with_gemini(
-    client: genai.Client,
+    client_or_clients: genai.Client | list[genai.Client],
     group: dict[str, Any],
     models: list[str],
+    groq_clients: list[Any] | None = None,
 ) -> tuple[list[QuestionDecision], str]:
     prompt_parts: list[Any] = []
 
@@ -199,46 +207,36 @@ def solve_group_with_gemini(
     header += "\n".join(q_lines)
 
     prompt_parts.append(header)
+    raw_images: list[tuple[bytes, str]] = []
     for img in group.get("images", []):
-        part = fetch_image_part(img["src"])
-        if part is not None:
-            prompt_parts.append(part)
+        loaded = fetch_image_bytes(img["src"])
+        if loaded is not None:
+            raw_images.append(loaded)
+            prompt_parts.append(types.Part.from_bytes(data=loaded[0], mime_type=loaded[1]))
 
     is_standalone = not passage and not group.get("images")
     thinking_lvl = "LOW" if is_standalone else "HIGH"
-    last_err = ""
-    for attempt in range(5):
-        if attempt > 0:
-            wait_s = min(30, 4 * (2 ** (attempt - 1))) + random.uniform(0.5, 2.5)
-            print(f"  [*] All models busy; waiting {wait_s:.1f}s before retry round {attempt + 1}/5...", flush=True)
-            time.sleep(wait_s)
-        for model_name in models:
-            try:
-                cfg_kwargs: dict[str, Any] = {
-                    "response_mime_type": "application/json",
-                    "response_schema": GroupAnswers,
-                    "temperature": 0.0,
-                }
-                if model_name.startswith("gemini-3") or model_name.startswith("gemini-4"):
-                    cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_level=thinking_lvl)
+    google_clients = client_or_clients if isinstance(client_or_clients, list) else [client_or_clients]
 
-                resp = client.models.generate_content(
-                    model=model_name,
-                    contents=prompt_parts,
-                    config=types.GenerateContentConfig(**cfg_kwargs),
-                )
-                parsed = GroupAnswers.model_validate_json(resp.text)
-                return parsed.answers, model_name
-            except Exception as exc:
-                last_err = f"{model_name}: {exc}"
-                msg = str(exc).lower()
-                if any(k in msg for k in ("503", "unavailable", "429", "resource_exhausted", "quota", "404", "not_found")):
-                    print(f"  [!] {model_name} unavailable/busy, trying next model...", flush=True)
-                    continue
-                print(f"  [!] {model_name} error ({str(exc)[:100]}), trying next model...", flush=True)
-                continue
+    google_err = None
+    if google_clients:
+        try:
+            return llm_router.run_google_with_rotation(
+                google_clients,
+                models,
+                prompt_parts,
+                thinking_lvl,
+                retries=2 if groq_clients else 4,
+                label=str(group.get("support_id") or "group"),
+            )
+        except Exception as exc:
+            google_err = exc
 
-    raise RuntimeError(f"All models failed for group {group.get('support_id')}: {last_err}")
+    if groq_clients:
+        print(f"  [*] Switching to Groq fallback for group {group.get('support_id')}...", flush=True)
+        return llm_router.solve_reading_with_groq(groq_clients, header, raw_images)
+
+    raise google_err or RuntimeError(f"No Google or Groq API keys configured for group {group.get('support_id')}")
 
 
 async def solve_attached_page(
@@ -247,10 +245,10 @@ async def solve_attached_page(
     submit: bool = False,
     model_override: str | None = None,
 ) -> None:
-    load_dotenv(ENV_FILE)
-    api_key = (os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY") or "").strip()
-    if not api_key:
-        raise RuntimeError(f"GOOGLE_API_KEY is not set in {ENV_FILE}")
+    google_keys, groq_keys = llm_router.load_api_keys(ENV_FILE)
+    if not google_keys and not groq_keys:
+        raise RuntimeError(f"No GOOGLE_API_KEY or GROQ_API_KEY found in {ENV_FILE}")
+    print(f"[*] Loaded {len(google_keys)} Google key(s) and {len(groq_keys)} Groq key(s).", flush=True)
 
     from browser_use import Browser
 
@@ -281,8 +279,9 @@ async def solve_attached_page(
     total_q = data["questionCount"]
     print(f"[*] Extracted {len(groups)} passage group(s), {total_q} total question(s).\n", flush=True)
 
-    client = genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=60000))
-    models = [model_override] if model_override else list(MODEL_CANDIDATES)
+    google_clients = llm_router.make_google_clients(google_keys, timeout_ms=60000)
+    groq_clients = llm_router.make_groq_clients(groq_keys, timeout_s=60.0)
+    models = [model_override] if model_override else list(llm_router.GOOGLE_MODELS)
     # Keep working model at the front once found
     active_models = list(models)
 
@@ -298,7 +297,7 @@ async def solve_attached_page(
             flush=True,
         )
         try:
-            decisions, used_model = solve_group_with_gemini(client, grp, active_models)
+            decisions, used_model = solve_group_with_gemini(google_clients, grp, active_models, groq_clients=groq_clients)
         except Exception as exc:
             print(f"  [!] Group {idx} failed after retries ({str(exc)[:100]}); skipping.", flush=True)
             continue

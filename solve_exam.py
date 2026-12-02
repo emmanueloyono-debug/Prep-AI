@@ -23,6 +23,7 @@ from dotenv import load_dotenv
 from google import genai
 from google.genai import types
 
+import llm_router
 import solve_listening
 import solve_page
 
@@ -166,7 +167,8 @@ def click_reading_selection(cdp: Any, sid: str, q: dict[str, Any], chosen_opt: d
 async def solve_current_exercise(
     cdp: Any,
     sid: str,
-    client: genai.Client,
+    google_clients: list[genai.Client],
+    groq_clients: list[Any],
     active_models: list[str],
     phase_title: str,
     concurrency: int = 2,
@@ -339,10 +341,10 @@ async def solve_current_exercise(
 
 
 async def run_exam(match_query: str | None, model_override: str | None = None, concurrency: int = 2) -> None:
-    load_dotenv(ENV_FILE)
-    api_key = (os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY") or "").strip()
-    if not api_key:
-        raise RuntimeError(f"GOOGLE_API_KEY is not set in {ENV_FILE}")
+    google_keys, groq_keys = llm_router.load_api_keys(ENV_FILE)
+    if not google_keys and not groq_keys:
+        raise RuntimeError(f"No GOOGLE_API_KEY or GROQ_API_KEY found in {ENV_FILE}")
+    print(f"[*] Loaded {len(google_keys)} Google key(s) and {len(groq_keys)} Groq key(s).", flush=True)
 
     from browser_use import Browser
 
@@ -392,8 +394,9 @@ async def run_exam(match_query: str | None, model_override: str | None = None, c
         status = "DONE" if p["hasResults"] else ("PENDING" if p["action"] else "NO_ACTION")
         print(f"    [{p['idx']}] {p['title']} -> {status}", flush=True)
 
-    client = genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=90000))
-    active_models = [model_override] if model_override else list(solve_page.MODEL_CANDIDATES)
+    google_clients = llm_router.make_google_clients(google_keys, timeout_ms=90000)
+    groq_clients = llm_router.make_groq_clients(groq_keys, timeout_s=60.0)
+    active_models = [model_override] if model_override else list(llm_router.GOOGLE_MODELS)
     results_summary: list[dict[str, Any]] = []
     started = time.monotonic()
 
@@ -407,7 +410,7 @@ async def run_exam(match_query: str | None, model_override: str | None = None, c
             phase_url,
             "document.querySelectorAll('.answer-label, input[type=radio]').length > 0",
         )
-        res = await solve_current_exercise(cdp, sid, client, active_models, p["title"], concurrency=concurrency)
+        res = await solve_current_exercise(cdp, sid, google_clients, groq_clients, active_models, p["title"], concurrency=concurrency)
         results_summary.append(res)
 
         print(f"    Returning to exam overview...", flush=True)

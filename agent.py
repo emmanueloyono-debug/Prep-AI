@@ -18,6 +18,8 @@ from typing import Any
 
 from dotenv import load_dotenv
 
+import llm_router
+
 PROJECT_DIR = Path(__file__).resolve().parent
 ENV_FILE = PROJECT_DIR / ".env"
 PLACEHOLDER_KEY = "PASTE_YOUR_GOOGLE_AI_STUDIO_KEY_HERE"
@@ -42,24 +44,21 @@ ACCURACY_SYSTEM_MESSAGE = """Accuracy & reliability rules for quizzes, forms, an
 8. STAY ON THIS EXACT PAGE: NEVER call new_tab(), goto_url(), or close_tab(), and NEVER click external links, logos, menus, or navigation buttons that leave the assigned page URL."""
 
 
-def load_config(model_override: str | None = None) -> tuple[str, list[str]]:
-    load_dotenv(ENV_FILE)
-
-    api_key = (os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY") or "").strip()
-    if not api_key or api_key == PLACEHOLDER_KEY:
-        print("\n[!] Google API key is not configured yet.")
-        print("    1. Go to: https://aistudio.google.com/apikey")
-        print("    2. Click 'Create API key' (free tier, no credit card required).")
-        print(f"    3. Open {ENV_FILE}")
-        print("    4. Replace PASTE_YOUR_GOOGLE_AI_STUDIO_KEY_HERE with your key and save.")
-        print("    5. Run this script again.\n")
+def load_config(model_override: str | None = None) -> tuple[list[str], list[str], list[str]]:
+    google_keys, groq_keys = llm_router.load_api_keys(ENV_FILE)
+    if not google_keys and not groq_keys:
+        print("\n[!] No Google or Groq API key is configured yet.")
+        print("    1. Go to: https://aistudio.google.com/apikey (free Google key) or https://console.groq.com/keys")
+        print(f"    2. Open {ENV_FILE}")
+        print("    3. Paste your key(s) and save.")
+        print("    4. Run this script again.\n")
         sys.exit(1)
 
     primary = (model_override or os.getenv("GEMINI_MODEL") or DEFAULT_MODEL).strip()
     if model_override:
-        return api_key, [primary]
+        return google_keys, groq_keys, [primary]
     models = [primary] + [m for m in FALLBACK_MODELS if m != primary]
-    return api_key, models
+    return google_keys, groq_keys, models
 
 
 def normalize_url(url: str) -> str:
@@ -246,9 +245,13 @@ def is_retryable_model_error(text: str) -> bool:
 
 
 async def run_agent(
-    args: argparse.Namespace, api_key: str, model_candidates: list[str], interactive_session: bool
+    args: argparse.Namespace,
+    google_keys: list[str],
+    groq_keys: list[str],
+    model_candidates: list[str],
+    interactive_session: bool,
 ) -> None:
-    from browser_use import Agent, Browser, ChatGoogle
+    from browser_use import Agent, Browser, ChatGoogle, ChatOpenAI
 
     if args.mode == "attach":
         print("\n[*] Connecting to your open Google Chrome browser...")
@@ -296,10 +299,19 @@ async def run_agent(
     final_result_obj = None
     active_agent = None
 
+    llm_attempts: list[tuple[str, Any]] = [
+        (f"{m}#k{k_idx}", ChatGoogle(model=m, api_key=gkey))
+        for m in model_candidates
+        for k_idx, gkey in enumerate(google_keys, start=1)
+    ] + [
+        (f"groq:{gm}#k{k_idx}", ChatOpenAI(model=gm, base_url="https://api.groq.com/openai/v1", api_key=qkey))
+        for gm in llm_router.GROQ_TEXT_MODELS
+        for k_idx, qkey in enumerate(groq_keys, start=1)
+    ]
+
     try:
-        for idx, model_name in enumerate(model_candidates):
-            print(f"\n[*] Using model: {model_name}")
-            llm = ChatGoogle(model=model_name, api_key=api_key)
+        for idx, (label, llm) in enumerate(llm_attempts):
+            print(f"\n[*] Using model: {label}")
             agent = Agent(
                 task=full_task,
                 llm=llm,
@@ -318,10 +330,10 @@ async def run_agent(
             if (
                 result.status == "error"
                 and result.steps == 0
-                and idx + 1 < len(model_candidates)
+                and idx + 1 < len(llm_attempts)
                 and is_retryable_model_error(error_blob)
             ):
-                print(f"[!] Model '{model_name}' unavailable/rate-limited; switching to '{model_candidates[idx + 1]}'...")
+                print(f"[!] '{label}' unavailable/rate-limited; switching to '{llm_attempts[idx + 1][0]}'...")
                 last_errors = errors
                 continue
 
@@ -443,14 +455,14 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
-    api_key, model_candidates = load_config(args.model)
+    google_keys, groq_keys, model_candidates = load_config(args.model)
     interactive_session = not bool(args.task)
     if interactive_session:
         args = prompt_interactive(args)
         if args.mode == "fresh" and not args.headless:
             args.keep_open = True
     try:
-        asyncio.run(run_agent(args, api_key, model_candidates, interactive_session))
+        asyncio.run(run_agent(args, google_keys, groq_keys, model_candidates, interactive_session))
     except KeyboardInterrupt:
         print("\n[*] Cancelled by user.")
     except SystemExit:
